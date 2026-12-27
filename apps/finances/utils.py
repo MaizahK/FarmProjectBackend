@@ -3,7 +3,7 @@ from zoneinfo import ZoneInfo
 from django.db import transaction
 from django.utils import timezone
 from django.contrib.contenttypes.models import ContentType
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from .models import FinancialTransaction, Expense, Sale, RecurringExpense, RecurringExpenseType
 from ..inventory.models import Inventory, InventoryTransaction
 from ..inventory.utils import adjust_inventory_stock, adjust_inventory_stock_v2
@@ -147,7 +147,8 @@ def process_financial_flow(user, tx_type, amount, category, item_name, ref_model
             # Products usually use object_id 0 in hybrid inventory systems
             target_inv_id = item_id if ref_model == 'animal' else 0
             
-            inv_item = Inventory.objects.filter(
+            # Locked until the sale is saved, so two sales can't both take the last of the stock
+            inv_item = Inventory.objects.select_for_update().filter(
                 content_type=ctype, 
                 object_id=target_inv_id,
                 category_name=category
@@ -258,6 +259,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
     entry_dt = resolve_entry_datetime(data.get('date'))
 
     reference_obj = None
+    movement = None
 
     # --- 1. EXPENSE FLOW ---
     if tx_type == 'EXPENSE':
@@ -281,7 +283,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
 
         if not is_standalone:
             # Update Inventory (linked to the expense so a delete can reverse it)
-            InventoryTransaction.objects.create(
+            movement = InventoryTransaction.objects.create(
                 content_type=ctype, object_id=item_id, transaction_type='PURCHASE',
                 quantity=qty, unit=unit, description=f"Bought {item_name}",
                 reference_type=ContentType.objects.get_for_model(reference_obj), reference_id=reference_obj.id
@@ -295,7 +297,8 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
             target_inv_id = item_id if ref_model == 'animal' else 0
 
             # Match on item_name too: it's the row adjust_inventory_stock_v2 deducts from
-            inv_item = Inventory.objects.filter(
+            # Locked until the sale is saved, so two sales can't both take the last of the stock
+            inv_item = Inventory.objects.select_for_update().filter(
                 content_type=ctype,
                 object_id=target_inv_id,
                 category_name=category,
@@ -321,7 +324,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
 
         if not is_standalone:
             # Inventory Movement (linked to the sale so a void can reverse it)
-            InventoryTransaction.objects.create(
+            movement = InventoryTransaction.objects.create(
                 content_type=ctype, object_id=item_id, transaction_type='SALE',
                 quantity=qty, unit=unit, description=f"Sold {item_name}",
                 reference_type=ContentType.objects.get_for_model(reference_obj), reference_id=reference_obj.id
@@ -335,7 +338,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
                 Animal.objects.filter(id=item_id).update(status='sold', is_active=False)
 
     # --- 3. LEDGER & LOG ---
-    FinancialTransaction.objects.create(
+    ledger_row = FinancialTransaction.objects.create(
         type=tx_type, amount=amount, category=category, item_name=item_name,
         reference_type=ContentType.objects.get_for_model(reference_obj),
         reference_id=reference_obj.id, payment_method=data.get('payment_method', 'Cash'),
@@ -344,10 +347,11 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
 
     # Stock movement + ledger rows carry the same date as the sale/expense, so
     # histories line up for entries made for a previous day. created_at is
-    # auto_now_add, hence the update after insert.
-    ref_ct = ContentType.objects.get_for_model(reference_obj)
-    InventoryTransaction.objects.filter(reference_type=ref_ct, reference_id=reference_obj.id).update(created_at=entry_dt)
-    FinancialTransaction.objects.filter(reference_type=ref_ct, reference_id=reference_obj.id).update(created_at=entry_dt)
+    # auto_now_add, hence the update after insert. Updated by id: searching by
+    # reference_* also locks rows of other unsaved entries and causes deadlocks.
+    if movement:
+        InventoryTransaction.objects.filter(pk=movement.pk).update(created_at=entry_dt)
+    FinancialTransaction.objects.filter(pk=ledger_row.pk).update(created_at=entry_dt)
 
     Logger.write(user, f"Finance: {tx_type}", f"Processed {category}", "Finance")
     return True
@@ -386,6 +390,10 @@ def reverse_financial_record(user, record):
     and remove its ledger rows. Raises ValidationError if purchased stock is
     already used up, so stock never goes negative.
     """
+    # Lock the record: if it is deleted twice at once, only the first one moves stock
+    if not type(record).objects.select_for_update().filter(pk=record.pk).first():
+        raise NotFound()
+
     record_ct = ContentType.objects.get_for_model(record)
     ledger = FinancialTransaction.objects.filter(reference_type=record_ct, reference_id=record.id)
     # The first row holds the original category/item; later rows are edit audits
@@ -400,7 +408,7 @@ def reverse_financial_record(user, record):
 
         if mv.transaction_type == 'PURCHASE':
             target_id = mv.object_id if model_name == 'animal' else 0
-            stock = Inventory.objects.filter(
+            stock = Inventory.objects.select_for_update().filter(
                 content_type=mv.content_type, object_id=target_id,
                 category_name=category, item_name=item_name,
             ).first()
@@ -426,7 +434,8 @@ def reverse_financial_record(user, record):
         if mv.transaction_type == 'SALE' and model_name == 'animal':
             Animal.objects.filter(id=mv.object_id).update(status='active', is_active=True)
 
-    ledger.delete()
+    # By id, so rows of other unsaved entries aren't locked (see process_unified_transaction)
+    FinancialTransaction.objects.filter(pk__in=list(ledger.values_list('pk', flat=True))).delete()
     kind = "Sale" if isinstance(record, Sale) else "Expense"
     Logger.write(user, f"Finance: {kind} reversed", f"Reversed {record.category_name} (id {record.id})", "Finance")
 

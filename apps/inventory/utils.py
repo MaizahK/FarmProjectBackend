@@ -1,7 +1,12 @@
 from .models import Inventory
 from ..logs.utils.helper import Logger
 from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 
+# Both helpers lock the stock row before reading it, so two requests at the same
+# moment take turns instead of overwriting each other's change.
+
+@transaction.atomic
 def adjust_inventory_stock(user, model_name, object_id, category, item_name, quantity, unit, action="add"):
     try:
         model_name = (model_name or "").lower()
@@ -21,7 +26,7 @@ def adjust_inventory_stock(user, model_name, object_id, category, item_name, qua
         }
 
         # Get or Create the record
-        inventory_item, created = Inventory.objects.get_or_create(
+        inventory_item, created = Inventory.objects.select_for_update().get_or_create(
             **search_criteria,
             defaults={
                 "unit": unit,
@@ -55,6 +60,7 @@ def adjust_inventory_stock(user, model_name, object_id, category, item_name, qua
         print(f"Inventory Error: {e}")
         return False
 
+@transaction.atomic
 def adjust_inventory_stock_v2(user, model_name, object_id, category, item_name, quantity, unit, action="add"):
     """
     Modified inventory utility to handle strict removal and record deletion.
@@ -64,7 +70,7 @@ def adjust_inventory_stock_v2(user, model_name, object_id, category, item_name, 
         content_type = ContentType.objects.get(model=model_name)
         target_id = object_id if model_name == 'animal' else 0
 
-        inventory_item, created = Inventory.objects.get_or_create(
+        inventory_item, created = Inventory.objects.select_for_update().get_or_create(
             content_type=content_type, category_name=category,
             item_name=item_name, object_id=target_id,
             defaults={"unit": unit, "quantity": 0}
