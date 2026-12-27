@@ -4,7 +4,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.exceptions import ValidationError
 from django.db import transaction as db_transaction
 from django.contrib.contenttypes.models import ContentType
-from .models import Sale, Expense, RecurringExpenseType, RecurringExpense, FinancialTransaction
+from .models import FinanceCategory, Sale, Expense, RecurringExpenseType, RecurringExpense, FinancialTransaction
 from .serializers import *
 from .utils import process_unified_transaction, reverse_financial_record
 
@@ -35,8 +35,30 @@ class FinancialTransactionViewSet(viewsets.ModelViewSet):
         except Exception as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
+class FinanceCategoryViewSet(viewsets.ModelViewSet):
+    """Sale/expense categories. `?type=SALE` or `?type=EXPENSE` narrows the list."""
+    queryset = FinanceCategory.objects.all()
+    serializer_class = FinanceCategorySerializer
+    permission_classes = [IsAuthenticated]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        cat_type = self.request.query_params.get('type')
+        return queryset.filter(type=cat_type.upper()) if cat_type else queryset
+
+    def destroy(self, request, *args, **kwargs):
+        category = self.get_object()
+        in_use = category.sales.count() + category.expenses.count()
+        if in_use:
+            kind = 'sale' if category.type == 'SALE' else 'expense'
+            return Response(
+                {"error": f"This category is used by {in_use} {kind}(s). Move those to another category first."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return super().destroy(request, *args, **kwargs)
+
 class SaleViewSet(viewsets.ModelViewSet):
-    queryset = Sale.objects.all()
+    queryset = Sale.objects.select_related('category')
     serializer_class = SaleSerializer
 
     def perform_create(self, serializer):
@@ -82,7 +104,7 @@ class SaleViewSet(viewsets.ModelViewSet):
             instance.delete()
 
 class ExpenseViewSet(viewsets.ModelViewSet):
-    queryset = Expense.objects.all()
+    queryset = Expense.objects.select_related('category')
     serializer_class = ExpenseSerializer
 
     def perform_create(self, serializer):

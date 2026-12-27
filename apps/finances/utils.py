@@ -253,6 +253,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
     recurring_type_id = data.get('recurring_type')
     is_paid = data.get('is_paid', True)
     notes = data.get('notes', '')
+    user_category = data.get('user_category')
     # Day the user is entering this for (defaults to now; past days allowed)
     entry_dt = resolve_entry_datetime(data.get('date'))
 
@@ -264,6 +265,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
             content_type=ctype,
             object_id=item_id,
             category_name=category,
+            category=user_category,
             amount=amount,
             is_paid=is_paid,
             description=f"Expense for {item_name}",
@@ -309,6 +311,7 @@ def process_unified_transaction(user, tx_type, amount, category, item_name, ref_
             content_type=ctype,
             object_id=item_id,
             category_name=category,
+            category=user_category,
             quantity=qty,
             price_per_item=amount / qty if qty > 0 else amount,
             is_paid=is_paid,

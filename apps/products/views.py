@@ -2,6 +2,7 @@ from django.shortcuts import render
 from ..logs.utils.helper import Logger
 from ..finances.utils import process_inventory_production, resolve_entry_datetime
 from rest_framework import viewsets
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
 from .models import Product, ProductType
 from .serializers import ProductSerializer, ProductTypeSerializer
@@ -21,7 +22,16 @@ class ProductTypeViewSet(viewsets.ModelViewSet):
             module="Products"
         )
 
+    def _check_unused(self, instance, action):
+        # Stock and sales store the type's name, and deleting a type cascades to
+        # its batches, so a type is locked once it has batches (deleted ones count).
+        batches = instance.items.count()
+        if batches:
+            raise ValidationError({"error": f"Can't {action} {instance.name}: it's used by {batches} batch(es)."})
+
     def perform_update(self, serializer):
+        if serializer.validated_data.get('name', serializer.instance.name) != serializer.instance.name:
+            self._check_unused(serializer.instance, "rename")
         instance = serializer.save()
         Logger.write(
             user=self.request.user,
@@ -31,6 +41,7 @@ class ProductTypeViewSet(viewsets.ModelViewSet):
         )
 
     def perform_destroy(self, instance):
+        self._check_unused(instance, "delete")
         name = instance.name
         instance.delete()
         Logger.write(
